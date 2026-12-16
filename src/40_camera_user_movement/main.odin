@@ -44,6 +44,12 @@ App :: struct {
 	imgui:                    ovk.ImGui,
 	implot:                   ovk.ImPlot,
 	fps:                      Fps_History,
+	show_fps:                 bool,
+	show_info:                bool,
+	show_scene:               bool,
+	show_assets:              bool,
+	asset_browser:            Asset_Browser,
+	scene_selection:          Scene_Selection,
 	delta_time:               f32,
 	camera:                   Camera,
 	move_forward:             bool,
@@ -52,6 +58,7 @@ App :: struct {
 	move_right:               bool,
 	move_up:                  bool,
 	move_down:                bool,
+	camera_control_enabled:   bool,
 	mouse_initialized:        bool,
 	last_mouse_x:             f64,
 	last_mouse_y:             f64,
@@ -89,6 +96,7 @@ init_app :: proc(app: ^App) -> (err: ovk.Error) {
 
 	ovk.set_key_callback(&app.window, rawptr(app), key_callback)
 	ovk.set_cursor_pos_callback(&app.window, rawptr(app), cursor_pos_callback)
+	app.camera_control_enabled = true
 	ovk.capture_mouse(&app.window)
 
 	// Pick physical device
@@ -261,6 +269,7 @@ destroy_app :: proc(app: ^App) {
 	ovk.destroy_shader(&app.shader)
 	ovk.destroy_swap_chain_helper(&app.swap_chain)
 	ovk.destroy_implot(&app.implot)
+	destroy_asset_browser(&app.asset_browser)
 	ovk.destroy_imgui(&app.imgui)
 	ovk.destroy_logical_device(&app.device)
 	ovk.destroy_window(&app.window)
@@ -406,6 +415,63 @@ update_uniform_buffer :: proc(ubo_mapped_buffer: ^ovk.Mapped_Buffer, swap_chain_
 	)
 }
 
+// Switch between camera movement and cursor interaction.
+toggle_camera_control :: proc(app: ^App) {
+	app.camera_control_enabled = !app.camera_control_enabled
+	app.move_forward = false
+	app.move_backward = false
+	app.move_left = false
+	app.move_right = false
+	app.move_up = false
+	app.move_down = false
+	app.mouse_initialized = false
+
+	if app.camera_control_enabled {
+		ovk.capture_mouse(&app.window)
+	} else {
+		glfw.SetInputMode(app.window.window_handle, glfw.CURSOR, glfw.CURSOR_NORMAL)
+	}
+}
+
+render_menu_bar :: proc(app: ^App) {
+	if !im.BeginMainMenuBar() {
+		return
+	}
+	if im.BeginMenu("Scene") {
+		if im.MenuItem("Camera control", "Escape", app.camera_control_enabled) {
+			toggle_camera_control(app)
+		}
+		im.EndMenu()
+	}
+	if im.BeginMenu("Project") {
+		im.TextDisabled("40 - Camera user movement")
+		im.Separator()
+		if im.MenuItem("Quit") {
+			app.running = false
+		}
+		im.EndMenu()
+	}
+	if im.BeginMenu("Debug") {
+		im.MenuItemBoolPtr("FPS counter", nil, &app.show_fps)
+		im.EndMenu()
+	}
+	if im.BeginMenu("Editor") {
+		im.MenuItemBoolPtr("Scene objects", nil, &app.show_scene)
+		im.MenuItemBoolPtr("Assets", nil, &app.show_assets)
+		im.MenuItemBoolPtr("Camera info", nil, &app.show_info)
+		im.EndMenu()
+	}
+	if im.BeginMenu("Help") {
+		im.Text("Escape: toggle camera control / GUI")
+		im.Text("Mouse: look around")
+		im.Text("WASD: move")
+		im.Text("Shift / E: world up")
+		im.Text("Ctrl / Q: world down")
+		im.EndMenu()
+	}
+	im.EndMainMenuBar()
+}
+
 // Key callback
 key_callback :: proc(window: ^ovk.Window, user_pointer: rawptr, key, scancode, action, mods: i32) {
 	app := cast(^App)user_pointer
@@ -413,8 +479,17 @@ key_callback :: proc(window: ^ovk.Window, user_pointer: rawptr, key, scancode, a
 
 	if key == glfw.KEY_ESCAPE {
 		if action == glfw.PRESS {
-			app.running = false
+			toggle_camera_control(app)
+			/*/
+			if !app.camera_control_enabled {
+				app.running = false
+			} else {
+				toggle_camera_control(app)
+			}
+			// */
 		}
+	} else if !app.camera_control_enabled {
+		return
 	} else if key == glfw.KEY_W {
 		app.move_forward = pressed
 	} else if key == glfw.KEY_S {
@@ -433,6 +508,9 @@ key_callback :: proc(window: ^ovk.Window, user_pointer: rawptr, key, scancode, a
 // Mouse callback used for FPS-style freelook.
 cursor_pos_callback :: proc(window: ^ovk.Window, user_pointer: rawptr, xpos, ypos: f64) {
 	app := cast(^App)user_pointer
+	if !app.camera_control_enabled {
+		return
+	}
 	if !app.mouse_initialized {
 		app.last_mouse_x = xpos
 		app.last_mouse_y = ypos
@@ -450,6 +528,10 @@ cursor_pos_callback :: proc(window: ^ovk.Window, user_pointer: rawptr, xpos, ypo
 }
 
 update_camera_movement :: proc(app: ^App) {
+	if !app.camera_control_enabled {
+		return
+	}
+
 	forward := get_camera_forward_vector(&app.camera)
 	right := get_camera_right_vector(&app.camera)
 	world_up := vec3{0.0, 1.0, 0.0}
@@ -484,12 +566,17 @@ run_app :: proc(app: ^App) -> (err: ovk.Error) {
 
 	fmt.println()
 	fmt.println("Vulkan initialization completed with success!")
-	fmt.println("Press Escape to quit.")
+	fmt.println("Press Escape to toggle camera control / GUI interaction. Project > Quit exits.")
+	fmt.println("WASD: move, E: world up, Q: world down.")
 
 	//---------------------
 	app.running = true
+	app.show_fps = true
+	app.show_info = true
+	app.show_scene = true
+	app.show_assets = true
 
-	// Event loop - keep the window open until the user closes it or hits Escape.
+	// Keep running until the window is closed or Project > Quit is selected.
 	last_frame := glfw.GetTime()
 	for !ovk.window_should_close(&app.window) && app.running {
 		// Measure the frame rate. now is the elapsed time in seconds since GLFW
@@ -512,20 +599,37 @@ run_app :: proc(app: ^App) -> (err: ovk.Error) {
 		// Start an ImGui frame and build the UI: the FPS counter window with
 		// its stats and the scrolling plot.
 		ovk.imgui_new_frame()
-		fps_counter_render(&app.fps, now)
+		render_menu_bar(app)
+		if app.show_assets {
+			render_assets_panel(app)
+		}
+		if app.show_scene {
+			render_scene_panel(app)
+		}
+		if app.show_fps {
+			fps_counter_render(&app.fps, now)
+		}
 
-		im.Begin("Info")
-		im.LabelText("Delta time", "%f", app.delta_time)
-		im.LabelText("Camera yaw", "%f", app.camera.yaw)
-		im.LabelText("Camera pitch", "%f", app.camera.pitch)
-		im.LabelText(
-			"Camera forward vec.",
-			"%f, %f, %f",
-			get_camera_forward_vector(&app.camera).x,
-			get_camera_forward_vector(&app.camera).y,
-			get_camera_forward_vector(&app.camera).z,
-		)
-		im.End()
+		if app.show_info {
+			im.Begin("Info")
+			if app.camera_control_enabled {
+				im.Text("Escape: release cursor for GUI")
+				im.Text("WASD: move | Shift/E: world up | Ctrl/Q: world down")
+			} else {
+				im.Text("Escape: resume camera control")
+			}
+			im.LabelText("Delta time", "%f", app.delta_time)
+			im.LabelText("Camera yaw", "%f", app.camera.yaw)
+			im.LabelText("Camera pitch", "%f", app.camera.pitch)
+			im.LabelText(
+				"Camera forward vec.",
+				"%f, %f, %f",
+				get_camera_forward_vector(&app.camera).x,
+				get_camera_forward_vector(&app.camera).y,
+				get_camera_forward_vector(&app.camera).z,
+			)
+			im.End()
+		}
 
 		im.Render()
 
