@@ -16,6 +16,7 @@ import "core:strings"
 import "core:time"
 
 import tinyobj "../../libs/tinyobj"
+import vma "../../libs/vma"
 import "vendor:glfw"
 import vk "vendor:vulkan"
 
@@ -1240,14 +1241,13 @@ destroy_swap_chain_image_views :: proc(device: vk.Device, swap_chain_image_views
 }
 
 create_buffer :: proc(
-	physical_device: vk.PhysicalDevice,
-	device: vk.Device,
+	allocator: vma.Allocator,
 	size: u64,
 	usage: vk.BufferUsageFlags,
 	properties: vk.MemoryPropertyFlags,
 ) -> (
 	vk.Buffer,
-	vk.DeviceMemory,
+	vma.Allocation,
 ) {
 
 	// Buffer creation
@@ -1258,75 +1258,44 @@ create_buffer :: proc(
 		sharingMode = .EXCLUSIVE,
 	}
 
+	allocation_info := vma.Allocation_Create_Info {
+		usage = .AUTO_PREFER_DEVICE,
+		required_flags = properties,
+	}
+	if .HOST_VISIBLE in properties {
+		allocation_info.usage = .AUTO_PREFER_HOST
+		allocation_info.flags = vma.HOST_ACCESS_SEQUENTIAL_WRITE
+	}
 	buffer: vk.Buffer
-	vk_check(vk.CreateBuffer(device, &buffer_info, nil, &buffer), "Failed to create buffer!")
-
-	// Memory allocation
-	mem_requirements: vk.MemoryRequirements
-	vk.GetBufferMemoryRequirements(device, buffer, &mem_requirements)
-
-	// Find the memory type based on mem requirements and asked properties.
-	memory_type_index, ok := find_memory_type(physical_device, mem_requirements.memoryTypeBits, properties)
-	if !ok {
-		fmt.eprintfln("Failed to find memory type.")
-		os.exit(1)
-	}
-
-	// Allocate...
-	alloc_info := vk.MemoryAllocateInfo {
-		sType           = .MEMORY_ALLOCATE_INFO,
-		allocationSize  = mem_requirements.size,
-		memoryTypeIndex = memory_type_index,
-	}
-
-	buffer_memory: vk.DeviceMemory
-	vk_check(vk.AllocateMemory(device, &alloc_info, nil, &buffer_memory), "Failed to allocate memory!")
-
-	// Bind the memory to the buffer
-	vk_check(vk.BindBufferMemory(device, buffer, buffer_memory, 0), "Failed to bind buffer memory!")
-
-	return buffer, buffer_memory
-
+	allocation: vma.Allocation
+	vk_check(vma.CreateBuffer(allocator, &buffer_info, &allocation_info, &buffer, &allocation, nil), "Failed to create VMA buffer!")
+	return buffer, allocation
 }
 
-find_memory_type :: proc(physical_device: vk.PhysicalDevice, type_filter: u32, properties: vk.MemoryPropertyFlags) -> (u32, bool) {
-	mem_properties: vk.PhysicalDeviceMemoryProperties
-	vk.GetPhysicalDeviceMemoryProperties(physical_device, &mem_properties)
-
-	for i in 0 ..< mem_properties.memoryTypeCount {
-		if (type_filter & (1 << i)) != 0 && (mem_properties.memoryTypes[i].propertyFlags & properties) == properties {
-			return i, true
-		}
-	}
-
-
-	return 0, false
-}
-
-mem_copy_to_buffer :: proc(device: vk.Device, buffer_memory: vk.DeviceMemory, data: []$T) {
+mem_copy_to_buffer :: proc(allocator: vma.Allocator, buffer_allocation: vma.Allocation, data: []$T) {
 
 	size := size_of(T) * len(data)
 	dest_data: rawptr
 
-	vk_check(vk.MapMemory(device, buffer_memory, 0, vk.DeviceSize(size), {}, &dest_data), "Failed to map memory!")
+	vk_check(vma.MapMemory(allocator, buffer_allocation, &dest_data), "Failed to map memory!")
 
 	mem.copy(dest_data, raw_data(data), size)
 
-	vk.UnmapMemory(device, buffer_memory)
+	vk_check(vma.FlushAllocation(allocator, buffer_allocation, 0, vk.DeviceSize(size)), "Failed to flush staging allocation!")
+	vma.UnmapMemory(allocator, buffer_allocation)
 
 }
 
-transfer_to_buffer :: proc(physical_device: vk.PhysicalDevice, device: vk.Device, command_pool: vk.CommandPool, queue: vk.Queue, data: []$T, dest_buffer: vk.Buffer) {
+transfer_to_buffer :: proc(allocator: vma.Allocator, device: vk.Device, command_pool: vk.CommandPool, queue: vk.Queue, data: []$T, dest_buffer: vk.Buffer) {
 
 	size := u64(size_of(T) * len(data))
 
 	// Staging buffer creation
-	staging_buffer, staging_buffer_memory := create_buffer(physical_device, device, size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
-	defer vk.DestroyBuffer(device, staging_buffer, nil)
-	defer vk.FreeMemory(device, staging_buffer_memory, nil)
+	staging_buffer, staging_buffer_allocation := create_buffer(allocator, size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
+	defer vma.DestroyBuffer(allocator, staging_buffer, staging_buffer_allocation)
 
 	// Copy data to staging buffer...
-	mem_copy_to_buffer(device, staging_buffer_memory, data)
+	mem_copy_to_buffer(allocator, staging_buffer_allocation, data)
 
 	// Command buffer to copy from staging to buffer
 	command_buffer := begin_single_time_commands(device, command_pool)
@@ -1489,8 +1458,7 @@ matrix4_perspective_vulkan :: proc(fovy, aspect, near, far: f32) -> (m: mat4) {
 }
 
 create_image :: proc(
-	physical_device: vk.PhysicalDevice,
-	device: vk.Device,
+	allocator: vma.Allocator,
 	width: u32,
 	height: u32,
 	mip_levels: u32,
@@ -1500,7 +1468,7 @@ create_image :: proc(
 	properties: vk.MemoryPropertyFlags,
 ) -> (
 	vk.Image,
-	vk.DeviceMemory,
+	vma.Allocation,
 ) {
 
 	// Image creation
@@ -1518,38 +1486,18 @@ create_image :: proc(
 		samples = samples,
 	}
 
+	allocation_info := vma.Allocation_Create_Info {
+		usage = .AUTO_PREFER_DEVICE,
+		required_flags = properties,
+	}
 	image: vk.Image
-	vk_check(vk.CreateImage(device, &image_info, nil, &image), "Failed to create image!")
-
-
-	// Memory allocation
-	mem_requirements: vk.MemoryRequirements
-	vk.GetImageMemoryRequirements(device, image, &mem_requirements)
-
-	// Find the memory type based on mem requirements and asked properties.
-	memory_type_index, ok := find_memory_type(physical_device, mem_requirements.memoryTypeBits, properties)
-	if !ok {
-		fmt.eprintfln("Failed to find memory type.")
-		os.exit(1)
-	}
-
-	// Allocate...
-	alloc_info := vk.MemoryAllocateInfo {
-		sType           = .MEMORY_ALLOCATE_INFO,
-		allocationSize  = mem_requirements.size,
-		memoryTypeIndex = memory_type_index,
-	}
-
-	image_memory: vk.DeviceMemory
-	vk_check(vk.AllocateMemory(device, &alloc_info, nil, &image_memory), "Failed to allocate memory!")
-
-	// Bind the memory to the buffer
-	vk_check(vk.BindImageMemory(device, image, image_memory, 0), "Failed to bind image memory!")
-
-	return image, image_memory
+	allocation: vma.Allocation
+	vk_check(vma.CreateImage(allocator, &image_info, &allocation_info, &image, &allocation, nil), "Failed to create VMA image!")
+	return image, allocation
 }
 
 create_texture_image :: proc(
+	allocator: vma.Allocator,
 	physical_device: vk.PhysicalDevice,
 	device: vk.Device,
 	path: string,
@@ -1557,7 +1505,7 @@ create_texture_image :: proc(
 	queue: vk.Queue,
 ) -> (
 	vk.Image,
-	vk.DeviceMemory,
+	vma.Allocation,
 	u32,
 ) {
 
@@ -1578,18 +1526,17 @@ create_texture_image :: proc(
 	mip_levels := u32(math.floor(math.log2(f32(max(width, height))))) + 1
 
 	// Staging buffer
-	staging_buffer, staging_buffer_memory := create_buffer(physical_device, device, size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
-	defer vk.DestroyBuffer(device, staging_buffer, nil)
-	defer vk.FreeMemory(device, staging_buffer_memory, nil)
+	staging_buffer, staging_buffer_allocation := create_buffer(allocator, size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
+	defer vma.DestroyBuffer(allocator, staging_buffer, staging_buffer_allocation)
 
 	// Copy image to staging buffer
-	mem_copy_to_buffer(device, staging_buffer_memory, bytes.buffer_to_bytes(&src_image.pixels))
+	mem_copy_to_buffer(allocator, staging_buffer_allocation, bytes.buffer_to_bytes(&src_image.pixels))
 
 	// No need of the original image anymore
 	img.destroy(src_image)
 
 	// Destination image
-	image, image_memory := create_image(physical_device, device, width, height, mip_levels, {._1}, .R8G8B8A8_SRGB, {.TRANSFER_SRC, .TRANSFER_DST, .SAMPLED}, {.DEVICE_LOCAL})
+	image, image_allocation := create_image(allocator, width, height, mip_levels, {._1}, .R8G8B8A8_SRGB, {.TRANSFER_SRC, .TRANSFER_DST, .SAMPLED}, {.DEVICE_LOCAL})
 
 
 	// We can use the same command buffer to do: transition -> transfer -> transition, the barriers are used to synchronize the commands.
@@ -1617,7 +1564,7 @@ create_texture_image :: proc(
 
 	end_single_time_commands(device, command_pool, command_buffer, queue)
 
-	return image, image_memory, mip_levels
+	return image, image_allocation, mip_levels
 }
 
 generate_mipmaps :: proc(physical_device: vk.PhysicalDevice, image: vk.Image, format: vk.Format, width: u32, height: u32, mip_levels: u32, command_buffer: vk.CommandBuffer) {
@@ -1787,20 +1734,19 @@ has_stencil_component :: proc(format: vk.Format) -> bool {
 }
 
 create_depth_resources :: proc(
-	physical_device: vk.PhysicalDevice,
+	allocator: vma.Allocator,
 	device: vk.Device,
 	depth_format: vk.Format,
 	swap_chain_extent: vk.Extent2D,
 	samples: vk.SampleCountFlags,
 ) -> (
 	vk.Image,
-	vk.DeviceMemory,
+	vma.Allocation,
 	vk.ImageView,
 ) {
 
-	depth_image, depth_image_memory := create_image(
-		physical_device,
-		device,
+	depth_image, depth_image_allocation := create_image(
+		allocator,
 		swap_chain_extent.width,
 		swap_chain_extent.height,
 		1,
@@ -1811,13 +1757,12 @@ create_depth_resources :: proc(
 	)
 	depth_image_view := create_image_view(device, depth_image, depth_format, {.DEPTH}, 1)
 
-	return depth_image, depth_image_memory, depth_image_view
+	return depth_image, depth_image_allocation, depth_image_view
 }
 
-destroy_depth_resources :: proc(device: vk.Device, depth_image: vk.Image, depth_image_memory: vk.DeviceMemory, depth_image_view: vk.ImageView) {
+destroy_depth_resources :: proc(allocator: vma.Allocator, device: vk.Device, depth_image: vk.Image, depth_image_allocation: vma.Allocation, depth_image_view: vk.ImageView) {
 	vk.DestroyImageView(device, depth_image_view, nil)
-	vk.FreeMemory(device, depth_image_memory, nil)
-	vk.DestroyImage(device, depth_image, nil)
+	vma.DestroyImage(allocator, depth_image, depth_image_allocation)
 }
 
 load_model :: proc(path: string) -> (vertices: []Vertex, indices: []u16) {
@@ -1876,20 +1821,19 @@ get_max_usable_sample_count :: proc(physical_device: vk.PhysicalDevice) -> vk.Sa
 
 
 create_color_resources :: proc(
-	physical_device: vk.PhysicalDevice,
+	allocator: vma.Allocator,
 	device: vk.Device,
 	color_format: vk.Format,
 	swap_chain_extent: vk.Extent2D,
 	samples: vk.SampleCountFlags,
 ) -> (
 	vk.Image,
-	vk.DeviceMemory,
+	vma.Allocation,
 	vk.ImageView,
 ) {
 
-	color_image, color_image_memory := create_image(
-		physical_device,
-		device,
+	color_image, color_image_allocation := create_image(
+		allocator,
 		swap_chain_extent.width,
 		swap_chain_extent.height,
 		1,
@@ -1900,14 +1844,13 @@ create_color_resources :: proc(
 	)
 	color_image_view := create_image_view(device, color_image, color_format, {.COLOR}, 1)
 
-	return color_image, color_image_memory, color_image_view
+	return color_image, color_image_allocation, color_image_view
 }
 
 
-destroy_color_resources :: proc(device: vk.Device, color_image: vk.Image, color_image_memory: vk.DeviceMemory, color_image_view: vk.ImageView) {
+destroy_color_resources :: proc(allocator: vma.Allocator, device: vk.Device, color_image: vk.Image, color_image_allocation: vma.Allocation, color_image_view: vk.ImageView) {
 	vk.DestroyImageView(device, color_image_view, nil)
-	vk.FreeMemory(device, color_image_memory, nil)
-	vk.DestroyImage(device, color_image, nil)
+	vma.DestroyImage(allocator, color_image, color_image_allocation)
 }
 
 main :: proc() {
@@ -1940,6 +1883,13 @@ main :: proc() {
 	device, graphics_queue := create_logical_device(physical_device, surface)
 	fmt.println("Logical device... OK")
 
+	// VMA loads memory-management functions through the same Vulkan loader.
+	allocator: vma.Allocator
+	vk_check(vma.CreateAllocator(instance, physical_device, device,
+	                             rawptr(glfw.GetInstanceProcAddress), rawptr(vk.GetDeviceProcAddr),
+	                             vk.API_VERSION_1_4, &allocator), "Failed to create VMA allocator!")
+	fmt.println("VMA allocator... OK")
+
 	// Create swap chain
 	swap_chain, swap_chain_extent, swap_chain_format := create_swap_chain(physical_device, device, surface, window)
 	fmt.println("Swap chain... OK")
@@ -1954,12 +1904,12 @@ main :: proc() {
 
 	// Color resources
 	samples := get_max_usable_sample_count(physical_device)
-	color_image, color_image_memory, color_image_view := create_color_resources(physical_device, device, swap_chain_format, swap_chain_extent, samples)
+	color_image, color_image_allocation, color_image_view := create_color_resources(allocator, device, swap_chain_format, swap_chain_extent, samples)
 	fmt.println("Color resource... OK")
 
 	// Depth resources
 	depth_format := find_depth_format(physical_device)
-	depth_image, depth_image_memory, depth_image_view := create_depth_resources(physical_device, device, depth_format, swap_chain_extent, samples)
+	depth_image, depth_image_allocation, depth_image_view := create_depth_resources(allocator, device, depth_format, swap_chain_extent, samples)
 	fmt.println("Depth resource... OK")
 
 	// Create shader module
@@ -2028,23 +1978,23 @@ main :: proc() {
 	fmt.println("Model loaded... OK")
 
 	// Create the vertex buffer on the GPU and with a transfer destination flag to allow copy from staging buffer
-	vertex_buffer, vertex_buffer_memory := create_buffer(physical_device, device, u64(size_of(Vertex) * len(vertices)), {.VERTEX_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
+	vertex_buffer, vertex_buffer_allocation := create_buffer(allocator, u64(size_of(Vertex) * len(vertices)), {.VERTEX_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	fmt.println("Vertex buffer... OK")
 
 	// Copy vertex data to memory
-	transfer_to_buffer(physical_device, device, command_pool, graphics_queue, vertices, vertex_buffer)
+	transfer_to_buffer(allocator, device, command_pool, graphics_queue, vertices, vertex_buffer)
 	fmt.println("Vertex copied to buffer using staging buffer... OK")
 
 	// Create the index buffer on the GPU and with a transfer destination flag to allow copy from staging buffer
-	index_buffer, index_buffer_memory := create_buffer(physical_device, device, u64(size_of(u16) * len(indices)), {.INDEX_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
+	index_buffer, index_buffer_allocation := create_buffer(allocator, u64(size_of(u16) * len(indices)), {.INDEX_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	fmt.println("Index buffer... OK")
 
 	// Copy index data to memory
-	transfer_to_buffer(physical_device, device, command_pool, graphics_queue, indices, index_buffer)
+	transfer_to_buffer(allocator, device, command_pool, graphics_queue, indices, index_buffer)
 	fmt.println("Indices copied to buffer using staging buffer... OK")
 
 	// Create texture image
-	image, image_memory, texture_mip_levels := create_texture_image(physical_device, device, "../../assets/models/viking_room/viking_room.png", command_pool, graphics_queue)
+	image, image_allocation, texture_mip_levels := create_texture_image(allocator, physical_device, device, "../../assets/models/viking_room/viking_room.png", command_pool, graphics_queue)
 	fmt.println("Texture image loaded... OK")
 
 	// Image view
@@ -2058,12 +2008,12 @@ main :: proc() {
 	// Uniform buffer
 	// One buffer per frame so the data can be updated for the next frame while the previous frame is being rendered on the GPU.
 	ubo_buffers: [NB_FRAMES_IN_FLIGHT]vk.Buffer
-	ubo_buffer_memories: [NB_FRAMES_IN_FLIGHT]vk.DeviceMemory
+	ubo_buffer_allocations: [NB_FRAMES_IN_FLIGHT]vma.Allocation
 	ubo_map_memory_ptrs: [NB_FRAMES_IN_FLIGHT]rawptr
 	for i in 0 ..< NB_FRAMES_IN_FLIGHT {
 		size := u64(size_of(Uniform_Buffer_Object))
-		ubo_buffers[i], ubo_buffer_memories[i] = create_buffer(physical_device, device, size, {.UNIFORM_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
-		vk_check(vk.MapMemory(device, ubo_buffer_memories[i], 0, vk.DeviceSize(size), {}, &ubo_map_memory_ptrs[i]), "Failed to map memory!")
+		ubo_buffers[i], ubo_buffer_allocations[i] = create_buffer(allocator, size, {.UNIFORM_BUFFER}, {.HOST_VISIBLE, .HOST_COHERENT})
+		vk_check(vma.MapMemory(allocator, ubo_buffer_allocations[i], &ubo_map_memory_ptrs[i]), "Failed to map memory!")
 	}
 	fmt.println("Uniform buffer... OK")
 
@@ -2151,8 +2101,8 @@ main :: proc() {
 			framebuffer_resized = false
 			wait_idle_device(device)
 
-			destroy_depth_resources(device, depth_image, depth_image_memory, depth_image_view)
-			destroy_color_resources(device, color_image, color_image_memory, color_image_view)
+			destroy_depth_resources(allocator, device, depth_image, depth_image_allocation, depth_image_view)
+			destroy_color_resources(allocator, device, color_image, color_image_allocation, color_image_view)
 			destroy_swap_chain_image_views(device, swap_chain_image_views)
 			destroy_swap_chain_images(device, swap_chain_images)
 			destroy_swap_chain(device, swap_chain)
@@ -2160,8 +2110,8 @@ main :: proc() {
 			swap_chain, swap_chain_extent, swap_chain_format = create_swap_chain(physical_device, device, surface, window)
 			swap_chain_images = get_swap_chain_images(device, swap_chain)
 			swap_chain_image_views = create_image_views(device, swap_chain_images, swap_chain_format)
-			color_image, color_image_memory, color_image_view = create_color_resources(physical_device, device, swap_chain_format, swap_chain_extent, samples)
-			depth_image, depth_image_memory, depth_image_view = create_depth_resources(physical_device, device, depth_format, swap_chain_extent, samples)
+			color_image, color_image_allocation, color_image_view = create_color_resources(allocator, device, swap_chain_format, swap_chain_extent, samples)
+			depth_image, depth_image_allocation, depth_image_view = create_depth_resources(allocator, device, depth_format, swap_chain_extent, samples)
 
 			fmt.println("Swap chain recreation... OK")
 		}
@@ -2181,9 +2131,8 @@ main :: proc() {
 		vk.DestroyDescriptorPool(device, descriptor_pool, nil)
 	}
 	for i in 0 ..< NB_FRAMES_IN_FLIGHT {
-		vk.UnmapMemory(device, ubo_buffer_memories[i])
-		vk.FreeMemory(device, ubo_buffer_memories[i], nil)
-		vk.DestroyBuffer(device, ubo_buffers[i], nil)
+		vma.UnmapMemory(allocator, ubo_buffer_allocations[i])
+		vma.DestroyBuffer(allocator, ubo_buffers[i], ubo_buffer_allocations[i])
 	}
 	if ubo_descriptor_set_layout != 0 {
 		vk.DestroyDescriptorSetLayout(device, ubo_descriptor_set_layout, nil)
@@ -2194,24 +2143,9 @@ main :: proc() {
 	if image_view != 0 {
 		vk.DestroyImageView(device, image_view, nil)
 	}
-	if image_memory != 0 {
-		vk.FreeMemory(device, image_memory, nil)
-	}
-	if image != 0 {
-		vk.DestroyImage(device, image, nil)
-	}
-	if index_buffer_memory != 0 {
-		vk.FreeMemory(device, index_buffer_memory, nil)
-	}
-	if index_buffer != 0 {
-		vk.DestroyBuffer(device, index_buffer, nil)
-	}
-	if vertex_buffer_memory != 0 {
-		vk.FreeMemory(device, vertex_buffer_memory, nil)
-	}
-	if vertex_buffer != 0 {
-		vk.DestroyBuffer(device, vertex_buffer, nil)
-	}
+	vma.DestroyImage(allocator, image, image_allocation)
+	vma.DestroyBuffer(allocator, index_buffer, index_buffer_allocation)
+	vma.DestroyBuffer(allocator, vertex_buffer, vertex_buffer_allocation)
 	for draw_fence in draw_fences {
 		if draw_fence != 0 {
 			vk.DestroyFence(device, draw_fence, nil)
@@ -2240,12 +2174,13 @@ main :: proc() {
 		vk.DestroyShaderModule(device, shader_module, nil)
 	}
 
-	destroy_depth_resources(device, depth_image, depth_image_memory, depth_image_view)
-	destroy_color_resources(device, color_image, color_image_memory, color_image_view)
+	destroy_depth_resources(allocator, device, depth_image, depth_image_allocation, depth_image_view)
+	destroy_color_resources(allocator, device, color_image, color_image_allocation, color_image_view)
 	destroy_swap_chain_image_views(device, swap_chain_image_views)
 	destroy_swap_chain_images(device, swap_chain_images)
 	destroy_swap_chain(device, swap_chain)
 
+	vma.DestroyAllocator(allocator)
 	if device != nil {
 		vk.DestroyDevice(device, nil)
 	}
